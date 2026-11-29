@@ -1,0 +1,166 @@
+# Outside watcher for battleintel.net (WoWsBattleIntel: Docs/BattleIntelServerArchitecture.md 14.4, TODO outage
+# 2026-11-27 item 6, owner 2026-11-29). A backstop for what battleintel-m cannot report: m itself dead, or the whole
+# house cut off (internet, power, Fritz!Box). It looks at https://battleintel.net/health from outside every 5 minutes
+# (GitHub often starts scheduled runs late or skips one: this is a backstop, not a fast alarm).
+#
+# Down = no answer or HTTP 5xx in three tries 30 s apart (a 4xx or another body is "odd": logged, never an alarm, the
+# same rule as m). Down for 30 min -> a Discord line with the owner's mention, again every 2 hours, and the run FAILS
+# so GitHub also e-mails the owner (one mail per ping). Back after a ping -> a Discord line, the run passes.
+# It cannot see a pause on m: planned work that keeps the site down longer than 30 min gets these lines too.
+#
+# Secrets (repository settings -> Secrets and variables -> Actions): DISCORD_WEBHOOK (its own webhook in the alerts
+# channel), DISCORD_PING_USER (the owner's Discord user ID). Without them it only logs.
+# State (down since, last ping) is carried from run to run in the Actions cache.
+# Test: Actions -> "Outside watcher" -> Run workflow -> tick "test": one Discord line with the mention + a failed run (mail).
+name: Outside watcher (battleintel.net)
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      test:
+        description: 'Send a test line (Discord mention + failed run = e-mail)'
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ['.github/workflows/outside-watcher.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: outside-watcher
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Restore state
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: outside-watcher-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: outside-watcher-
+
+      - name: Check battleintel.net
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          DISCORD_PING_USER: ${{ secrets.DISCORD_PING_USER }}
+          TEST: ${{ inputs.test && 'yes' || '' }}
+        run: |
+          mkdir -p state
+          python3 - <<'PY'
+          import json, os, sys, time, urllib.error, urllib.request
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          URL = 'https://battleintel.net/health'
+          STATE = 'state/watch.json'
+          PING_AFTER = 30 * 60
+          REPEAT = 2 * 3600
+          BERLIN = ZoneInfo('Europe/Berlin')
+
+          def hhmm(t):
+              return datetime.fromtimestamp(t, BERLIN).strftime('%H:%M')
+
+          def dur(s):
+              m = int(max(0, s) // 60)
+              return f'{m} min' if m < 60 else f'{m // 60} h {m % 60} min'
+
+          def check_once():
+              req = urllib.request.Request(URL, headers={'User-Agent': 'battleintel-outside-watcher (GitHub Actions)'})
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      body = ' '.join(r.read(300).decode('utf-8', 'replace').split())
+                      ok = r.status == 200 and (body == 'ok' or body.startswith('ok '))
+                      return ('ok' if ok else 'odd'), f'HTTP {r.status} "{body[:40]}"'
+              except urllib.error.HTTPError as e:
+                  return ('down' if e.code >= 500 else 'odd'), f'HTTP {e.code}'
+              except Exception as e:
+                  return 'down', f'no answer ({type(e).__name__})'
+
+          def check():
+              seen = []
+              for i in range(3):
+                  kind, text = check_once()
+                  seen.append((kind, text))
+                  if kind == 'ok':
+                      return kind, text
+                  if i < 2:
+                      time.sleep(30)
+              kinds = {k for k, _ in seen}
+              return ('down' if kinds == {'down'} else 'odd'), '; '.join(t for _, t in seen)
+
+          def send(text, ping):
+              hook = os.environ.get('DISCORD_WEBHOOK', '').strip()
+              uid = os.environ.get('DISCORD_PING_USER', '').strip()
+              if not hook:
+                  print('::warning::no DISCORD_WEBHOOK secret: nothing sent')
+                  return False
+              body = {'username': 'outside watcher (GitHub)', 'content': text[:1900], 'allowed_mentions': {'parse': []}}
+              if ping and uid.isdigit():
+                  body['content'] = f'<@{uid}> {text}'[:1900]
+                  body['allowed_mentions'] = {'parse': [], 'users': [uid]}
+              req = urllib.request.Request(hook, data=json.dumps(body).encode(), method='POST',
+                                           headers={'Content-Type': 'application/json', 'User-Agent': 'battleintel-outside-watcher'})
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      return 200 <= r.status < 300
+              except Exception as e:
+                  print(f'::warning::Discord send failed: {type(e).__name__}')
+                  return False
+
+          try:
+              st = json.load(open(STATE))
+          except (OSError, ValueError):
+              st = {}
+          st.setdefault('down_since', None)
+          st.setdefault('last_ping', None)
+          st.setdefault('pings', 0)
+          now = time.time()
+          fail = None
+
+          if os.environ.get('TEST'):
+              sent = send('🧪 Test from the **outside watcher** (GitHub Actions): this is how a "battleintel.net down" '
+                          'line from outside the house arrives. This run fails on purpose, so GitHub e-mails you too.', True)
+              fail = 'test run: fails on purpose so that GitHub sends its e-mail' + ('' if sent else ' (Discord NOT sent)')
+
+          kind, text = check()
+          print(f'::notice title=battleintel.net::{kind}: {text}')
+          if kind == 'down':
+              if st['down_since'] is None:
+                  st['down_since'] = now
+              down_for = now - st['down_since']
+              due = st['last_ping'] is None or now - st['last_ping'] >= REPEAT
+              if down_for >= PING_AFTER and due:
+                  still = 'still ' if st['pings'] else ''
+                  send(f'🚨 **Outside watcher**: battleintel.net {still}**DOWN** for {dur(down_for)} '
+                       f'(since about {hhmm(st["down_since"])}, seen from GitHub: {text}). If m said nothing, m or the '
+                       f'house (internet, power) is down too. Dashboard http://192.168.178.14 (home network only).', True)
+                  st['last_ping'] = now
+                  st['pings'] += 1
+                  fail = f'battleintel.net down for {dur(down_for)} ({text})'
+          else:
+              if st['down_since'] is not None and st['pings']:
+                  send(f'✅ **Outside watcher**: battleintel.net back after about {dur(now - st["down_since"])} '
+                       f'(since about {hhmm(st["down_since"])}).', False)
+              st.update(down_since=None, last_ping=None, pings=0)
+              if kind == 'odd':
+                  print(f'::warning title=battleintel.net::answers, but not "ok": {text} (no alarm)')
+
+          json.dump(st, open(STATE, 'w'))
+          if fail:
+              print(f'::error title=Outside watcher::{fail}')
+              sys.exit(1)
+          PY
+
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: outside-watcher-${{ github.run_id }}-${{ github.run_attempt }}
